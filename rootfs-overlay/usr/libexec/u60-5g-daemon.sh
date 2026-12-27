@@ -11,6 +11,33 @@ QMI_PID=""
 SLP_PID=""
 ETH_DHCP_PID=""
 
+# netifd may replace resolv.conf.auto after the independent STA lease
+# was published. Restore only an empty file, never substitute 5G DNS.
+restore_repeater_dns_if_empty() {
+	local state=/tmp/run/u60-repeater.json dns ns tmp
+	[ ! -s "$RESOLV_AUTO" ] && [ -s "$state" ] || return 0
+	[ "$(jsonfilter -i "$state" -e '@.active' 2>/dev/null)" = true ] || return 0
+	ip -4 route show default dev wlan0 2>/dev/null | grep -q '^default' ||
+		ip -6 route show default dev wlan0 2>/dev/null | grep -q '^default' || return 0
+	dns="$(jsonfilter -i "$state" -e '@.dns' 2>/dev/null)" || return 0
+	case "$dns" in ''|*[!0-9a-fA-F.:\ ]*) return 0 ;; esac
+	tmp="$(mktemp "$RESOLV_AUTO.XXXXXX")" || return 0
+	{
+		echo '# u60-repeater'
+		for ns in $dns; do
+			case "$ns" in *.*|*:*) printf 'nameserver %s\n' "$ns" ;; esac
+		done
+	} >"$tmp"
+	if grep -q '^nameserver ' "$tmp" &&
+	   [ "$(jsonfilter -i "$state" -e '@.active' 2>/dev/null)" = true ] &&
+	   [ "$(jsonfilter -i "$state" -e '@.dns' 2>/dev/null)" = "$dns" ] &&
+	   [ ! -s "$RESOLV_AUTO" ] && chmod 0644 "$tmp" && mv -f "$tmp" "$RESOLV_AUTO"; then
+		killall -HUP dnsmasq 2>/dev/null || :
+	else
+		rm -f "$tmp"
+	fi
+}
+
 run_qmi_diag() {
 	if [ -x "$DIAG_LOADER" ] && [ -x /usr/libexec/u60-qmi-diag ]; then
 		"$DIAG_LOADER" --library-path "$DIAG_LIBPATH" /usr/libexec/u60-qmi-diag "$@"
@@ -806,6 +833,8 @@ if ! grep -q '^# u60-repeater$' "$RESOLV_AUTO" 2>/dev/null && \
    ! grep -q '"active":true' /tmp/run/u60-repeater.json 2>/dev/null; then
 	cp -f "/tmp/resolv.conf.d/resolv.conf.5g" "$RESOLV_AUTO"
 	killall -HUP dnsmasq 2>/dev/null || :
+else
+	restore_repeater_dns_if_empty
 fi
 fi # end non-Ethernet L3 IP configuration
 
@@ -875,6 +904,8 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 	wait "$SLP_PID" 2>/dev/null || :
 	SLP_PID=""
 	kill -0 "$QMI_PID" 2>/dev/null || break
+
+	[ -s "$RESOLV_AUTO" ] || restore_repeater_dns_if_empty
 
 	# If MPSS underwent an SSR recovery ($WAN_DEV disappeared when rmnet_ipa0 reset), recycle immediately
 	if [ ! -d "/sys/class/net/$WAN_DEV" ] || [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" != "running" ]; then
